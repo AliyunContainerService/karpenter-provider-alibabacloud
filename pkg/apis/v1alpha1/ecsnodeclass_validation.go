@@ -18,8 +18,13 @@ package v1alpha1
 
 import (
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 var ramRoleNameRegex = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -374,6 +379,52 @@ func (nc *ECSNodeClass) validateKubelet() error {
 	if kubelet.ImageGCHighThresholdPercent != nil && kubelet.ImageGCLowThresholdPercent != nil &&
 		*kubelet.ImageGCHighThresholdPercent < *kubelet.ImageGCLowThresholdPercent {
 		return fmt.Errorf("kubelet.imageGCHighThresholdPercent must be greater than or equal to imageGCLowThresholdPercent")
+	}
+	if err := validateKubeletReserved("kubelet.kubeReserved", kubelet.KubeReserved); err != nil {
+		return err
+	}
+	if err := validateKubeletReserved("kubelet.systemReserved", kubelet.SystemReserved); err != nil {
+		return err
+	}
+	if err := validateKubeletEvictionThresholds("kubelet.evictionHard", kubelet.EvictionHard); err != nil {
+		return err
+	}
+	if err := validateKubeletEvictionThresholds("kubelet.evictionSoft", kubelet.EvictionSoft); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateKubeletReserved(field string, values map[corev1.ResourceName]string) error {
+	for name, raw := range values {
+		q, err := resource.ParseQuantity(strings.TrimSpace(raw))
+		if err != nil {
+			return fmt.Errorf("%s[%q] has invalid quantity %q: %w", field, name, raw, err)
+		}
+		if q.Sign() < 0 {
+			return fmt.Errorf("%s[%q] must be non-negative, got %q", field, name, raw)
+		}
+	}
+	return nil
+}
+
+func validateKubeletEvictionThresholds(field string, thresholds map[string]string) error {
+	for key, raw := range thresholds {
+		trimmed := strings.TrimSpace(raw)
+		if strings.HasSuffix(trimmed, "%") {
+			pct, err := strconv.ParseFloat(strings.TrimSuffix(trimmed, "%"), 64)
+			if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 || pct > 100 {
+				return fmt.Errorf("%s[%q] percentage must be between 0%% and 100%%, got %q", field, key, raw)
+			}
+			continue
+		}
+		q, err := resource.ParseQuantity(trimmed)
+		if err != nil {
+			return fmt.Errorf("%s[%q] has invalid threshold %q: %w", field, key, raw, err)
+		}
+		if q.Sign() < 0 {
+			return fmt.Errorf("%s[%q] must be non-negative, got %q", field, key, raw)
+		}
 	}
 	return nil
 }

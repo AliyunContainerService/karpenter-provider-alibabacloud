@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,7 @@ import (
 	coreapis "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
+	karpenterresources "sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
 // CloudProvider implements the Karpenter CloudProvider interface for Alibaba Cloud
@@ -118,6 +120,11 @@ const (
 const (
 	ResourcePodsForExclusiveEniEnabled corev1.ResourceName = "alibabacloud.com/exclusive-eni"
 	DefaultPodsLimit                                       = 110
+
+	evictionSignalMemoryAvailable       = "memory.available"
+	evictionSignalNodeFSAvailable       = "nodefs.available"
+	defaultKubeReservedEphemeralStorage = "1Gi"
+	defaultEvictionNodeFSAvailablePct   = 10.0
 )
 
 // Create creates a new instance for the given NodeClaim.
@@ -216,7 +223,7 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *coreapis.NodeClai
 	}
 
 	// 11. Convert instance to NodeClaim
-	createdNodeClaim := c.convertInstanceToNodeClaim(ctx, inst, nodeClaim, filteredTypes, nodeClass.Spec.ClusterID)
+	createdNodeClaim := c.convertInstanceToNodeClaim(ctx, inst, nodeClaim, filteredTypes, nodeClass)
 
 	// 12. Set NodeClass hash annotation for drift detection
 	hash := calculateNodeClassHash(nodeClass)
@@ -282,12 +289,12 @@ func (c *CloudProvider) Get(ctx context.Context, providerID string) (*coreapis.N
 	var capacity corev1.ResourceList
 	var allocatable corev1.ResourceList
 	var matchedIT *instancetype.InstanceType
+	nodeClass := c.resolveNodeClassFromInstance(ctx, inst)
 	for _, it := range instanceTypes {
 		if it.Name == inst.InstanceType {
 			var err error
 			matchedIT = it
-			clusterID := inst.Tags[v1alpha1.TagClusterID]
-			capacity, allocatable, err = c.calculateCapacityAndAllocatable(ctx, it, clusterID)
+			capacity, allocatable, err = c.calculateCapacityAndAllocatable(ctx, it, nodeClass)
 			if err != nil {
 				return nil, err
 			}
@@ -338,6 +345,7 @@ func (c *CloudProvider) List(ctx context.Context) ([]*coreapis.NodeClaim, error)
 	}
 
 	// Convert all instances to NodeClaims
+	nodeClassCache := make(map[string]*v1alpha1.ECSNodeClass)
 	nodeClaims := make([]*coreapis.NodeClaim, 0, len(instances))
 	for _, inst := range instances {
 		// Find instance type capacity
@@ -345,9 +353,17 @@ func (c *CloudProvider) List(ctx context.Context) ([]*coreapis.NodeClaim, error)
 		var allocatable corev1.ResourceList
 		matchedIT := instanceTypeMap[inst.InstanceType]
 		if matchedIT != nil {
+			var nodeClass *v1alpha1.ECSNodeClass
+			if nodePoolName := inst.Tags[v1alpha1.TagNodePool]; nodePoolName != "" {
+				if cached, ok := nodeClassCache[nodePoolName]; ok {
+					nodeClass = cached
+				} else {
+					nodeClass = c.resolveNodeClassFromInstance(ctx, inst)
+					nodeClassCache[nodePoolName] = nodeClass
+				}
+			}
 			// Ignore error here, just skip if calculation fails
-			clusterID := inst.Tags[v1alpha1.TagClusterID]
-			capacity, allocatable, _ = c.calculateCapacityAndAllocatable(ctx, matchedIT, clusterID)
+			capacity, allocatable, _ = c.calculateCapacityAndAllocatable(ctx, matchedIT, nodeClass)
 		}
 
 		// Parse launch time
@@ -425,7 +441,6 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 		return nil, cloudprovider.NewCreateError(fmt.Errorf("resolving nodeclass readiness, nodeclass is in Ready=Unknown: %s", nodeClassReady.Message), "NodeClassReadinessUnknown", "NodeClass is in Ready=Unknown")
 	}
 
-
 	// 3. DEFENSIVE CHECK: Verify VSwitches are populated
 	// This catches the race condition where NodeClass is marked Ready but status has not been fully populated.
 	// Without this check, we proceed with empty availableZones, resulting in 0 offerings for all instance types.
@@ -480,7 +495,7 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 			continue
 		}
 
-		capacity, _, err := c.calculateCapacityAndAllocatable(ctx, it, nodeClass.Spec.ClusterID)
+		capacity, overhead, err := c.calculateCapacityAndOverhead(ctx, it, nodeClass)
 		if err != nil {
 			logger.Error(err, "failed to calculate capacity", "instanceType", it.Name)
 			continue
@@ -532,23 +547,6 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 			"instanceType", it.Name,
 			"offerings", len(offerings))
 
-		// Calculate overhead once and distribute appropriately
-		totalOverhead := calculateOverhead(ctx, it)
-		// Split overhead among different components
-		// This is a simplified approach - in production, each should be configurable
-		evictionThreshold := corev1.ResourceList{
-			corev1.ResourceMemory: divideQuantity(totalOverhead[corev1.ResourceMemory], 3),
-			corev1.ResourceCPU:    divideQuantity(totalOverhead[corev1.ResourceCPU], 3),
-		}
-		kubeReserved := corev1.ResourceList{
-			corev1.ResourceMemory: divideQuantity(totalOverhead[corev1.ResourceMemory], 3),
-			corev1.ResourceCPU:    divideQuantity(totalOverhead[corev1.ResourceCPU], 3),
-		}
-		systemReserved := corev1.ResourceList{
-			corev1.ResourceMemory: divideQuantity(totalOverhead[corev1.ResourceMemory], 3),
-			corev1.ResourceCPU:    divideQuantity(totalOverhead[corev1.ResourceCPU], 3),
-		}
-
 		// Collect unique zones and capacity types across all offerings for InstanceType-level Requirements.
 		offeringZones := lo.Keys(lo.SliceToMap(offerings, func(o *cloudprovider.Offering) (string, struct{}) {
 			return o.Requirements.Get(corev1.LabelTopologyZone).Any(), struct{}{}
@@ -564,11 +562,7 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 			Capacity:     capacity,
 			Offerings:    offerings,
 			Requirements: buildInstanceTypeRequirements(it, options.FromContext(ctx).Region, offeringZones, offeringCapTypes),
-			Overhead: &cloudprovider.InstanceTypeOverhead{
-				EvictionThreshold: evictionThreshold,
-				KubeReserved:      kubeReserved,
-				SystemReserved:    systemReserved,
-			},
+			Overhead:     overhead,
 		}
 
 		coreInstanceTypes = append(coreInstanceTypes, coreIT)
@@ -1083,7 +1077,7 @@ func validateRAMRoleForCreate(nodeClass *v1alpha1.ECSNodeClass) (string, error) 
 	return *nodeClass.Status.RAMRole, nil
 }
 
-func (c *CloudProvider) convertInstanceToNodeClaim(ctx context.Context, inst *instance.Instance, original *coreapis.NodeClaim, instanceTypes []*instancetype.InstanceType, clusterID string) *coreapis.NodeClaim {
+func (c *CloudProvider) convertInstanceToNodeClaim(ctx context.Context, inst *instance.Instance, original *coreapis.NodeClaim, instanceTypes []*instancetype.InstanceType, nodeClass *v1alpha1.ECSNodeClass) *coreapis.NodeClaim {
 	// Find instance type info
 	var capacity corev1.ResourceList
 	var allocatable corev1.ResourceList
@@ -1092,7 +1086,7 @@ func (c *CloudProvider) convertInstanceToNodeClaim(ctx context.Context, inst *in
 	for _, it := range instanceTypes {
 		if it.Name == inst.InstanceType {
 			matchedIT = it
-			capacity, allocatable, _ = c.calculateCapacityAndAllocatable(ctx, it, clusterID)
+			capacity, allocatable, _ = c.calculateCapacityAndAllocatable(ctx, it, nodeClass)
 			break
 		}
 	}
@@ -1105,6 +1099,31 @@ func (c *CloudProvider) convertInstanceToNodeClaim(ctx context.Context, inst *in
 	nodeClaim.Status.ImageID = inst.ImageID
 	nodeClaim.Labels = instanceLabelsFromInstance(inst, matchedIT)
 	return nodeClaim
+}
+
+// resolveNodeClassFromInstance resolves the ECSNodeClass associated with an instance
+// through its NodePool tag. Returns nil when kubeClient is unavailable or the
+// NodePool/ECSNodeClass cannot be found, allowing callers to fall back to defaults.
+func (c *CloudProvider) resolveNodeClassFromInstance(ctx context.Context, inst *instance.Instance) *v1alpha1.ECSNodeClass {
+	if c.kubeClient == nil || inst == nil {
+		return nil
+	}
+	nodePoolName := inst.Tags[v1alpha1.TagNodePool]
+	if nodePoolName == "" {
+		return nil
+	}
+	nodePool := &coreapis.NodePool{}
+	if err := c.kubeClient.Get(ctx, client.ObjectKey{Name: nodePoolName}, nodePool); err != nil {
+		return nil
+	}
+	if nodePool.Spec.Template.Spec.NodeClassRef == nil || nodePool.Spec.Template.Spec.NodeClassRef.Name == "" {
+		return nil
+	}
+	nodeClass := &v1alpha1.ECSNodeClass{}
+	if err := c.kubeClient.Get(ctx, client.ObjectKey{Name: nodePool.Spec.Template.Spec.NodeClassRef.Name}, nodeClass); err != nil {
+		return nil
+	}
+	return nodeClass
 }
 
 func setNodeClassHashAnnotation(nodeClaim *coreapis.NodeClaim, hash string) {
@@ -1299,17 +1318,194 @@ func resourcesSubtract(lhs, rhs corev1.ResourceList) corev1.ResourceList {
 	return result
 }
 
-// calculateCapacityAndAllocatable calculates capacity and allocatable resources for an instance type
-func (c *CloudProvider) calculateCapacityAndAllocatable(ctx context.Context, it *instancetype.InstanceType, clusterID string) (capacity, allocatable corev1.ResourceList, err error) {
+// ephemeralStorageCapacity computes the node ephemeral-storage capacity from
+// the normalized ECSNodeClass system disk size (defaulting to 40Gi when unset).
+// DataDisks are intentionally excluded because ACK bootstrap does not mount
+// them as kubelet/containerd nodefs; RAID0 instance store is also excluded until
+// local disk RAID0 formatting/mounting is implemented in bootstrap.
+func ephemeralStorageCapacity(nodeClass *v1alpha1.ECSNodeClass) (*resource.Quantity, error) {
+	var spec v1alpha1.ECSNodeClassSpec
+	if nodeClass != nil {
+		spec = nodeClass.Spec
+	}
+	disks, err := v1alpha1.NormalizeDisks(spec)
+	if err != nil {
+		return nil, err
+	}
+	storageBytes := int64(disks.SystemDisk.Size) * 1024 * 1024 * 1024
+	return resource.NewQuantity(storageBytes, resource.BinarySI), nil
+}
+
+// calculateInstanceTypeOverhead computes KubeReserved, SystemReserved, and
+// EvictionThreshold for an instance type, incorporating ephemeral-storage
+// defaults and optional ECSNodeClass kubelet configuration overrides.
+func calculateInstanceTypeOverhead(ctx context.Context, it *instancetype.InstanceType, capacity corev1.ResourceList, nodeClass *v1alpha1.ECSNodeClass) *cloudprovider.InstanceTypeOverhead {
+	baseOverhead := calculateOverhead(ctx, it)
+
+	kubeReserved := corev1.ResourceList{
+		corev1.ResourceCPU:              baseOverhead[corev1.ResourceCPU],
+		corev1.ResourceEphemeralStorage: resource.MustParse(defaultKubeReservedEphemeralStorage),
+	}
+	systemReserved := corev1.ResourceList{
+		corev1.ResourceMemory: baseOverhead[corev1.ResourceMemory],
+	}
+	evictionThreshold := corev1.ResourceList{}
+
+	storageCap := capacity[corev1.ResourceEphemeralStorage]
+	if storageCap.Sign() > 0 {
+		defaultEvictionBytes := int64(math.Ceil(float64(storageCap.Value()) * defaultEvictionNodeFSAvailablePct / 100.0))
+		evictionThreshold[corev1.ResourceEphemeralStorage] = *resource.NewQuantity(defaultEvictionBytes, resource.BinarySI)
+	}
+
+	if nodeClass != nil && nodeClass.Spec.Kubelet != nil {
+		kc := nodeClass.Spec.Kubelet
+
+		applyReservedOverrides(ctx, kubeReserved, kc.KubeReserved, "kubeReserved")
+
+		// Apply systemReserved overrides while preserving VM memory overhead so
+		// hypervisor memory reservation is not lost when users set systemReserved.memory.
+		userSystemReserved := corev1.ResourceList{}
+		applyReservedOverrides(ctx, userSystemReserved, kc.SystemReserved, "systemReserved")
+		for name, q := range userSystemReserved {
+			if name == corev1.ResourceMemory {
+				mem := systemReserved[corev1.ResourceMemory]
+				mem.Add(q)
+				systemReserved[corev1.ResourceMemory] = mem
+			} else {
+				systemReserved[name] = q
+			}
+		}
+
+		applyEvictionOverrides(ctx, evictionThreshold, capacity, kc.EvictionHard, kc.EvictionSoft)
+	}
+
+	clampEphemeralStorageOverhead(ctx, storageCap, evictionThreshold, kubeReserved, systemReserved)
+
+	return &cloudprovider.InstanceTypeOverhead{
+		KubeReserved:      kubeReserved,
+		SystemReserved:    systemReserved,
+		EvictionThreshold: evictionThreshold,
+	}
+}
+
+func applyReservedOverrides(ctx context.Context, target corev1.ResourceList, overrides map[corev1.ResourceName]string, fieldName string) {
+	for name, raw := range overrides {
+		q, err := resource.ParseQuantity(raw)
+		if err != nil || q.Sign() < 0 {
+			log.FromContext(ctx).V(1).Info("Ignoring invalid kubelet reserved quantity",
+				"field", fieldName, "resource", name, "value", raw, "error", err)
+			continue
+		}
+		target[name] = q
+	}
+}
+
+func applyEvictionOverrides(ctx context.Context, evictionThreshold corev1.ResourceList, capacity corev1.ResourceList, evictionHard, evictionSoft map[string]string) {
+	override := corev1.ResourceList{}
+	hasMemOverride := false
+	hasStorageOverride := false
+
+	for _, signals := range []map[string]string{evictionHard, evictionSoft} {
+		if len(signals) == 0 {
+			continue
+		}
+		if raw, ok := signals[evictionSignalMemoryAvailable]; ok {
+			if q, valid := parseEvictionSignal(ctx, capacity[corev1.ResourceMemory], raw, evictionSignalMemoryAvailable); valid {
+				if !hasMemOverride || q.Cmp(override[corev1.ResourceMemory]) > 0 {
+					override[corev1.ResourceMemory] = q
+					hasMemOverride = true
+				}
+			}
+		}
+		if raw, ok := signals[evictionSignalNodeFSAvailable]; ok {
+			if q, valid := parseEvictionSignal(ctx, capacity[corev1.ResourceEphemeralStorage], raw, evictionSignalNodeFSAvailable); valid {
+				if !hasStorageOverride || q.Cmp(override[corev1.ResourceEphemeralStorage]) > 0 {
+					override[corev1.ResourceEphemeralStorage] = q
+					hasStorageOverride = true
+				}
+			}
+		}
+	}
+
+	if hasMemOverride {
+		evictionThreshold[corev1.ResourceMemory] = override[corev1.ResourceMemory]
+	}
+	if hasStorageOverride {
+		evictionThreshold[corev1.ResourceEphemeralStorage] = override[corev1.ResourceEphemeralStorage]
+	}
+}
+
+func parseEvictionSignal(ctx context.Context, capacity resource.Quantity, raw, signal string) (resource.Quantity, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasSuffix(trimmed, "%") {
+		pct, err := strconv.ParseFloat(strings.TrimSuffix(trimmed, "%"), 64)
+		if err != nil || math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 || pct > 100 {
+			log.FromContext(ctx).V(1).Info("Ignoring invalid kubelet eviction percentage",
+				"signal", signal, "value", raw, "error", err)
+			return resource.Quantity{}, false
+		}
+		// Per kubelet configuration spec, 100% disables the eviction threshold.
+		if pct == 100 {
+			return *resource.NewQuantity(0, resource.BinarySI), true
+		}
+		bytes := int64(math.Ceil(float64(capacity.Value()) * pct / 100.0))
+		return *resource.NewQuantity(bytes, resource.BinarySI), true
+	}
+
+	q, err := resource.ParseQuantity(trimmed)
+	if err != nil || q.Sign() < 0 {
+		log.FromContext(ctx).V(1).Info("Ignoring invalid kubelet eviction quantity",
+			"signal", signal, "value", raw, "error", err)
+		return resource.Quantity{}, false
+	}
+	return q, true
+}
+
+// clampEphemeralStorageOverhead caps the combined ephemeral-storage overhead to
+// capacity so Allocatable[ephemeral-storage] never becomes negative (negative
+// allocatable causes Karpenter core's resources.Fits to reject all pods).
+func clampEphemeralStorageOverhead(ctx context.Context, capacity resource.Quantity, components ...corev1.ResourceList) {
+	remaining := capacity.Value()
+	if remaining < 0 {
+		remaining = 0
+	}
+	clamped := false
+	for _, list := range components {
+		q, ok := list[corev1.ResourceEphemeralStorage]
+		if !ok {
+			continue
+		}
+		if q.Value() > remaining {
+			list[corev1.ResourceEphemeralStorage] = *resource.NewQuantity(remaining, resource.BinarySI)
+			remaining = 0
+			clamped = true
+		} else {
+			remaining -= q.Value()
+		}
+	}
+	if clamped {
+		log.FromContext(ctx).Info("Clamped ephemeral-storage overhead to systemDisk capacity to prevent negative allocatable",
+			"capacity", capacity.String())
+	}
+}
+
+// calculateCapacityAndOverhead calculates capacity and structured overhead for an instance type.
+func (c *CloudProvider) calculateCapacityAndOverhead(ctx context.Context, it *instancetype.InstanceType, nodeClass *v1alpha1.ECSNodeClass) (corev1.ResourceList, *cloudprovider.InstanceTypeOverhead, error) {
 	if it.CPU == nil || it.Memory == nil {
 		return nil, nil, fmt.Errorf("instance type %s has nil CPU or Memory", it.Name)
 	}
 
+	ephemeralStorage, err := ephemeralStorageCapacity(nodeClass)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to calculate ephemeral-storage capacity: %w", err)
+	}
+
 	// Create capacity ResourceList
-	capacity = corev1.ResourceList{
-		corev1.ResourceCPU:    *it.CPU,
-		corev1.ResourceMemory: *it.Memory,
-		corev1.ResourcePods:   *resource.NewQuantity(DefaultPodsLimit, resource.DecimalSI),
+	capacity := corev1.ResourceList{
+		corev1.ResourceCPU:              *it.CPU,
+		corev1.ResourceMemory:           *it.Memory,
+		corev1.ResourcePods:             *resource.NewQuantity(DefaultPodsLimit, resource.DecimalSI),
+		corev1.ResourceEphemeralStorage: *ephemeralStorage,
 	}
 
 	// Add GPU resources if available
@@ -1334,10 +1530,17 @@ func (c *CloudProvider) calculateCapacityAndAllocatable(ctx context.Context, it 
 		}
 	}
 
-	// Calculate allocatable by subtracting overhead
-	overhead := calculateOverhead(ctx, it)
-	allocatable = resourcesSubtract(capacity, overhead)
+	overhead := calculateInstanceTypeOverhead(ctx, it, capacity, nodeClass)
+	return capacity, overhead, nil
+}
 
+// calculateCapacityAndAllocatable calculates capacity and allocatable resources for an instance type
+func (c *CloudProvider) calculateCapacityAndAllocatable(ctx context.Context, it *instancetype.InstanceType, nodeClass *v1alpha1.ECSNodeClass) (capacity, allocatable corev1.ResourceList, err error) {
+	capacity, overhead, err := c.calculateCapacityAndOverhead(ctx, it, nodeClass)
+	if err != nil {
+		return nil, nil, err
+	}
+	allocatable = karpenterresources.Subtract(capacity, overhead.Total())
 	return capacity, allocatable, nil
 }
 
