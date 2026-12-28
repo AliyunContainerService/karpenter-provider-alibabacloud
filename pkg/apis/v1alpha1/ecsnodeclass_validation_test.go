@@ -640,3 +640,82 @@ func TestECSNodeClassDefaultMetadataOptions(t *testing.T) {
 		}
 	})
 }
+
+func TestECSNodeClassValidateKubeletReservedAndEviction(t *testing.T) {
+	tests := []struct {
+		name        string
+		kubelet     *KubeletConfiguration
+		wantErrText string
+	}{
+		{
+			name: "valid reserved quantities and eviction thresholds",
+			kubelet: &KubeletConfiguration{
+				KubeReserved: map[corev1.ResourceName]string{
+					corev1.ResourceCPU:              "100m",
+					corev1.ResourceMemory:           "512Mi",
+					corev1.ResourceEphemeralStorage: "2Gi",
+				},
+				SystemReserved: map[corev1.ResourceName]string{
+					corev1.ResourceEphemeralStorage: "1Gi",
+				},
+				EvictionHard: map[string]string{
+					"memory.available":  "100Mi",
+					"nodefs.available":  "10%",
+					"nodefs.inodesFree": "5%",
+				},
+				EvictionSoft: map[string]string{
+					"nodefs.available": "100%",
+				},
+			},
+		},
+		{
+			name: "invalid kubeReserved quantity",
+			kubelet: &KubeletConfiguration{
+				KubeReserved: map[corev1.ResourceName]string{
+					corev1.ResourceEphemeralStorage: "invalid",
+				},
+			},
+			wantErrText: "kubelet.kubeReserved",
+		},
+		{
+			name: "negative systemReserved quantity",
+			kubelet: &KubeletConfiguration{
+				SystemReserved: map[corev1.ResourceName]string{
+					corev1.ResourceEphemeralStorage: "-1Gi",
+				},
+			},
+			wantErrText: "kubelet.systemReserved",
+		},
+		{
+			name: "evictionHard percentage out of range",
+			kubelet: &KubeletConfiguration{
+				EvictionHard: map[string]string{
+					"nodefs.available": "120%",
+				},
+			},
+			wantErrText: "kubelet.evictionHard",
+		},
+		{
+			name: "evictionSoft invalid threshold",
+			kubelet: &KubeletConfiguration{
+				EvictionSoft: map[string]string{
+					"nodefs.available": "abc",
+				},
+			},
+			wantErrText: "kubelet.evictionSoft",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nodeClass := validValidationNodeClassForUnit()
+			nodeClass.Spec.Kubelet = tt.kubelet
+			err := nodeClass.Validate()
+			if tt.wantErrText == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErrText)
+		})
+	}
+}
