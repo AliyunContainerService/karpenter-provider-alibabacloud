@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/apis/v1alpha1"
+	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/cache"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/clients"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/errors"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/operator/options"
@@ -75,6 +76,7 @@ type CloudProvider struct {
 	launchTemplateProvider  *launchtemplate.Provider
 	bootstrapProvider       *bootstrap.Provider
 	instanceProfileProvider *instanceprofile.Provider
+	unavailableOfferings    *cache.UnavailableOfferingsCache
 	csClient                clients.CSClient
 
 	clusterNetworkConfig *cluster.NetworkConfig
@@ -94,7 +96,11 @@ func New(
 	launchTemplateProvider *launchtemplate.Provider,
 	bootstrapProvider *bootstrap.Provider,
 	networkConfig *cluster.NetworkConfig,
+	unavailableOfferings *cache.UnavailableOfferingsCache,
 ) *CloudProvider {
+	if unavailableOfferings == nil {
+		unavailableOfferings = cache.NewUnavailableOfferingsCache()
+	}
 	return &CloudProvider{
 		kubeClient:              kubeClient,
 		instanceProvider:        instanceProvider,
@@ -106,6 +112,7 @@ func New(
 		launchTemplateProvider:  launchTemplateProvider,
 		bootstrapProvider:       bootstrapProvider,
 		instanceProfileProvider: instanceProfileProvider,
+		unavailableOfferings:    unavailableOfferings,
 		clusterNetworkConfig:    networkConfig,
 	}
 }
@@ -210,9 +217,12 @@ func (c *CloudProvider) Create(ctx context.Context, nodeClaim *coreapis.NodeClai
 	// 8. Build tags for the instance
 	tags := BuildInstanceTags(nodeClaim, nodeClass)
 
-	// 9. Create instance using instance provider
+	// 9. Create instance using deterministic price-ordered candidates with fallback
 	instanceID, err := c.createInstanceWithRetry(ctx, nodeClaim, nodeClass, filteredTypes, images, vswitches, securityGroups, userData, tags)
 	if err != nil {
+		if cloudprovider.IsInsufficientCapacityError(err) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
 
@@ -469,24 +479,27 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 	// Log filtered instance types (only at debug level)
 	logger.V(1).Info("Filtered instance types", "count", len(filteredTypes))
 
-	// 5. Filter by availability zones (from VSwitches)
+	// 5. Filter by availability zones (from VSwitches) and track per-zone vSwitches
+	// so IP-exhausted vSwitches in unavailableOfferings can mark an entire zone unavailable
+	// only when every configured vSwitch in that zone is exhausted.
 	availableZones := make(map[string]bool)
+	zoneVSwitches := make(map[string][]string)
 	for _, vs := range nodeClass.Status.VSwitches {
-		// Support both Zone and ZoneID fields
-		zoneID := vs.ZoneID
+		zoneID := vswitchZoneID(vs)
 		if zoneID == "" {
-			zoneID = vs.Zone
+			continue
 		}
 		availableZones[zoneID] = true
+		if vs.ID != "" {
+			zoneVSwitches[zoneID] = append(zoneVSwitches[zoneID], vs.ID)
+		}
 	}
 
 	// Log available zones (only at debug level)
 	logger.V(1).Info("Available zones", "zones", availableZones)
 
-	// 6. Update pricing information (if methods exist)
-	// Note: Pricing provider may not have these exact methods, skip for now
-
-	// 7. Convert to core InstanceType format
+	// 6. Convert to core InstanceType format, joining ZoneInfo availability,
+	// UnavailableOfferingsCache short-term exclusions, and pricingProvider 3-tier prices.
 	coreInstanceTypes := make([]*cloudprovider.InstanceType, 0, len(filteredTypes))
 	for _, it := range filteredTypes {
 		// Validate instance type has required fields
@@ -504,7 +517,8 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 		// Create one offering per (zone, capacityType) combination.
 		// Offerings are created for ALL known capacity types in each configured zone, including
 		// temporarily-unavailable ones (Available=false). This prevents the karpenter drift
-		// controller from falsely evicting running nodes when zone inventory drops to zero:
+		// controller from falsely evicting running nodes when zone inventory drops to zero or
+		// after a RunInstances NoStock marks UnavailableOfferingsCache:
 		// HasCompatible() finds the offering regardless of Available; the scheduler uses
 		// Offerings.Available() and therefore only places NEW pods on Available=true offerings.
 		offerings := make(cloudprovider.Offerings, 0)
@@ -512,6 +526,7 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 			if !availableZones[zoneID] {
 				continue // zone not configured in NodeClass VSwitches — always skip
 			}
+			zoneHasAvailableVSwitch := c.hasAvailableVSwitchInZone(zoneVSwitches[zoneID])
 			// Build per-capacity-type availability: KnownCapacityTypes drives the offering set;
 			// CapacityTypes (subset) marks which ones currently have stock.
 			capTypeAvailability := make(map[string]bool)
@@ -522,12 +537,20 @@ func (c *CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *coreapis
 				capTypeAvailability[ct] = true // has stock
 			}
 			for capType, isAvailable := range capTypeAvailability {
+				if isAvailable {
+					if !zoneHasAvailableVSwitch {
+						isAvailable = false
+					} else if c.unavailableOfferings != nil && !c.unavailableOfferings.IsAvailable(it.Name, zoneID, capType) {
+						isAvailable = false
+					}
+				}
+				price, _ := c.pricingProvider.ResolvePrice(it, zoneID, capType)
 				offerings = append(offerings, &cloudprovider.Offering{
 					Requirements: scheduling.NewRequirements(
 						scheduling.NewRequirement(corev1.LabelTopologyZone, corev1.NodeSelectorOpIn, zoneID),
 						scheduling.NewRequirement(coreapis.CapacityTypeLabelKey, corev1.NodeSelectorOpIn, capType),
 					),
-					Price:     0.0, // Pricing not implemented yet
+					Price:     price,
 					Available: isAvailable,
 				})
 			}
@@ -912,6 +935,18 @@ func (c *CloudProvider) filterInstanceTypesByRequirements(ctx context.Context, i
 	return c.instanceTypeProvider.Filter(ctx, instanceTypes, itRequirements)
 }
 
+func (c *CloudProvider) hasAvailableVSwitchInZone(vswitchIDs []string) bool {
+	if c.unavailableOfferings == nil || len(vswitchIDs) == 0 {
+		return true
+	}
+	for _, id := range vswitchIDs {
+		if c.unavailableOfferings.IsVSwitchAvailable(id) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *CloudProvider) createInstanceWithRetry(ctx context.Context, nodeClaim *coreapis.NodeClaim, nodeClass *v1alpha1.ECSNodeClass, instanceTypes []*instancetype.InstanceType, images []v1alpha1.Image, vswitches []v1alpha1.VSwitch, securityGroups []v1alpha1.SecurityGroup, userData string, tags map[string]string) (string, error) {
 	if len(instanceTypes) == 0 || len(images) == 0 || len(vswitches) == 0 || len(securityGroups) == 0 {
 		return "", fmt.Errorf("missing required parameters for instance creation")
@@ -932,11 +967,6 @@ func (c *CloudProvider) createInstanceWithRetry(ctx context.Context, nodeClaim *
 	}
 	securityGroupIDs = securitygroups.NormalizeIDs(securityGroupIDs)
 
-	// Derive capacity type from NodeClaim requirements (karpenter.sh/capacity-type),
-	// then translate it into the ECS SpotStrategy request parameter. Both steps are
-	// centralized in pkg/utils/ecs so the spot semantics stay consistent everywhere.
-	capacityType := capacityTypeFromRequirements(nodeClaim.Spec.Requirements)
-
 	// Build data disks once (independent of instance type).
 	var dataDisks []instance.DataDisk
 	if len(disks.DataDisks) > 0 {
@@ -955,65 +985,53 @@ func (c *CloudProvider) createInstanceWithRetry(ctx context.Context, nodeClaim *
 		}
 	}
 
-	// Outer loop: iterate instance types in Karpenter's priority order.
-	// For each instance type, try all vSwitches (inner fallback). This mirrors
-	// the upstream AWS provider behaviour — if the first instance type has no
-	// capacity in any zone, we fall back to the next best fit rather than
-	// failing the whole launch.
-	logger := log.FromContext(ctx)
-	var lastErr error
-	for _, it := range instanceTypes {
-		// Pick an image whose architecture matches this instance type. The
-		// NodeClass may resolve images for multiple architectures; blindly
-		// taking the first one can hand an arm64 instance an x86_64 image
-		// (or vice versa), which ECS rejects. For single-arch NodeClasses
-		// this is a no-op.
-		image := selectImageForArchitecture(images, it.Architecture)
+	candidates := buildLaunchCandidates(
+		instanceTypes,
+		vswitches,
+		images,
+		nodeClaim.Spec.Requirements,
+		c.pricingProvider,
+		c.unavailableOfferings,
+	)
 
-		baseOpts := instance.CreateOptions{
-			InstanceType:     it.Name,
-			ImageID:          image.ID,
-			SecurityGroupIDs: securityGroupIDs,
-			UserData:         userData,
-			Tags:             tags,
-			RAMRoleName:      ramRoleName,
-			MetadataOptions:  convertMetadataOptions(nodeClass.Spec.MetadataOptions),
-			SystemDisk: instance.SystemDisk{
-				Category:         disks.SystemDisk.Category,
-				Size:             disks.SystemDisk.Size,
-				PerformanceLevel: disks.SystemDisk.PerformanceLevel,
-				Encrypted:        disks.SystemDisk.Encrypted,
-				KMSKeyID:         disks.SystemDisk.KMSKeyID,
-			},
-			InstanceStorePolicy: disks.InstanceStorePolicy,
-			DataDisks:           dataDisks,
-			SpotStrategy:        ecsutil.SpotStrategyForCapacityType(capacityType, nodeClass.Spec.SpotStrategy),
-		}
-		if capacityType == v1alpha1.CapacityTypeSpot && nodeClass.Spec.SpotPriceLimit != nil {
-			baseOpts.SpotPriceLimit = *nodeClass.Spec.SpotPriceLimit
-		}
-
-		if c.clusterNetworkConfig != nil && c.clusterNetworkConfig.DualStack {
-			one := int32(1)
-			baseOpts.Ipv6AddressCount = &one
-		}
-
-		instanceID, err := vswitchFallbackCreate(ctx, baseOpts, vswitches, c.instanceProvider.Create)
-		if err == nil {
-			return instanceID, nil
-		}
-
-		if errors.IsInsufficientCapacityError(err) {
-			logger.Info("instance type unavailable in all zones, trying next instance type",
-				"instanceType", it.Name, "error", err)
-			lastErr = err
-			continue
-		}
-		// Non-capacity errors (parameter, permission, etc.) fail fast — retrying
-		// a different instance type won't fix a bad parameter.
-		return "", fmt.Errorf("failed to create instance: %w", err)
-	}
-	return "", fmt.Errorf("all instance types exhausted across all zones (%d types tried), last error: %w", len(instanceTypes), lastErr)
+	maxAttempts := options.FromContext(ctx).MaxCreateCandidateAttempts
+	return launchFromCandidates(
+		ctx,
+		candidates,
+		maxAttempts,
+		c.unavailableOfferings,
+		func(cand launchCandidate) instance.CreateOptions {
+			opts := instance.CreateOptions{
+				InstanceType:     cand.instanceType.Name,
+				ImageID:          cand.image.ID,
+				VSwitchID:        cand.vswitch.ID,
+				SecurityGroupIDs: securityGroupIDs,
+				UserData:         userData,
+				Tags:             tags,
+				RAMRoleName:      ramRoleName,
+				MetadataOptions:  convertMetadataOptions(nodeClass.Spec.MetadataOptions),
+				SystemDisk: instance.SystemDisk{
+					Category:         disks.SystemDisk.Category,
+					Size:             disks.SystemDisk.Size,
+					PerformanceLevel: disks.SystemDisk.PerformanceLevel,
+					Encrypted:        disks.SystemDisk.Encrypted,
+					KMSKeyID:         disks.SystemDisk.KMSKeyID,
+				},
+				InstanceStorePolicy: disks.InstanceStorePolicy,
+				DataDisks:           dataDisks,
+				SpotStrategy:        ecsutil.SpotStrategyForCapacityType(cand.capacityType, nodeClass.Spec.SpotStrategy),
+			}
+			if cand.capacityType == v1alpha1.CapacityTypeSpot && nodeClass.Spec.SpotPriceLimit != nil {
+				opts.SpotPriceLimit = *nodeClass.Spec.SpotPriceLimit
+			}
+			if c.clusterNetworkConfig != nil && c.clusterNetworkConfig.DualStack {
+				one := int32(1)
+				opts.Ipv6AddressCount = &one
+			}
+			return opts
+		},
+		c.instanceProvider.Create,
+	)
 }
 
 // vswitchFallbackCreate tries vswitches in order, falling back to the next on capacity or IP-exhaustion

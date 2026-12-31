@@ -18,13 +18,15 @@ package controllers
 
 import (
 	"context"
+
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/controllers/nodeclaim/garbagecollection"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/controllers/nodeclaim/tagging"
-	"github.com/awslabs/operatorpkg/controller"
-
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/controllers/nodeclass/hash"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/controllers/nodeclass/status"
+	pricingcontroller "github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/controllers/pricing"
 	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/operator"
+	"github.com/AliyunContainerService/karpenter-provider-alibabacloud/pkg/operator/options"
+	"github.com/awslabs/operatorpkg/controller"
 )
 
 func NewControllers(
@@ -63,6 +65,22 @@ func NewControllers(
 			alibabaOperator.InstanceProvider,
 		),
 	)
+
+	// Pricing refresh controller (enabled when both flag and feature gate are on)
+	opts := alibabaOperator.Options
+	if opts == nil {
+		opts = options.FromContext(ctx)
+	}
+	if opts.PricingRefreshEnabled && opts.GatesParsed.Enabled(options.FeatureGatePricingRefresh) {
+		controllers = append(controllers,
+			pricingcontroller.NewController(
+				kubeClient,
+				alibabaOperator.InstanceTypeProvider,
+				alibabaOperator.PricingProvider,
+				opts.PricingRefreshInterval,
+			),
+		)
+	}
 
 	return controllers
 }

@@ -17,9 +17,155 @@ limitations under the License.
 package errors
 
 import (
+	"context"
 	"fmt"
+	"syscall"
 	"testing"
+
+	"github.com/alibabacloud-go/tea/tea"
+	"github.com/stretchr/testify/assert"
 )
+
+func sdkErr(code string, status int) error {
+	return &tea.SDKError{
+		Code:       tea.String(code),
+		StatusCode: tea.Int(status),
+		Message:    tea.String("ecs error: " + code),
+	}
+}
+
+func TestClassifyCreateError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		want     CreateFailureClass
+		wantCap  bool
+	}{
+		{
+			name:    "NoStock SDK error",
+			err:     sdkErr(ErrCodeNoStock, 403),
+			want:    FailureClassOfferingUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "SpotStockNotEnough string error",
+			err:     fmt.Errorf("failed: %s", ErrCodeSpotStockNotEnough),
+			want:    FailureClassOfferingUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "InvalidResourceType.NotSupported",
+			err:     sdkErr(ErrCodeResourceTypeNotSupported, 400),
+			want:    FailureClassOfferingUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "InvalidSystemDiskCategory.ValueNotSupported is offering incompatible",
+			err:     sdkErr(ErrCodeInvalidSystemDiskCategory, 400),
+			want:    FailureClassOfferingIncompatible,
+			wantCap: false,
+		},
+		{
+			name:    "InvalidInstanceType.NotSupportDiskCategory string error is offering incompatible",
+			err:     fmt.Errorf("failed: %s", ErrCodeInstanceTypeNotSupportDiskCat),
+			want:    FailureClassOfferingIncompatible,
+			wantCap: false,
+		},
+		{
+			name:    "InvalidInstanceType.NotSupported is terminal",
+			err:     sdkErr(ErrCodeInvalidInstanceType, 400),
+			want:    FailureClassTerminal,
+			wantCap: false,
+		},
+		{
+			name:    "VSwitch IP not enough",
+			err:     sdkErr(ErrCodeVSwitchIPNotEnough, 403),
+			want:    FailureClassVSwitchIPExhausted,
+			wantCap: true,
+		},
+		{
+			name:    "Zone not on sale",
+			err:     sdkErr(ErrCodeZoneNotOnSale, 403),
+			want:    FailureClassZoneCapacityUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "Zone capacity type not on sale",
+			err:     sdkErr(ErrCodeZoneCapacityTypeNotOnSale, 403),
+			want:    FailureClassZoneCapacityUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "Spot unavailable for account",
+			err:     sdkErr(ErrCodeSpotNotAvailable, 403),
+			want:    FailureClassCapacityTypeUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "Spot quota exceeded allows fallback to on-demand",
+			err:     sdkErr(ErrCodeQuotaExceedSpot, 403),
+			want:    FailureClassCapacityTypeUnavailable,
+			wantCap: true,
+		},
+		{
+			name:    "Throttling is transient",
+			err:     sdkErr(ErrCodeThrottlingUser, 400),
+			want:    FailureClassTransient,
+			wantCap: false,
+		},
+		{
+			name:    "HTTP 503 is transient",
+			err:     sdkErr("UnknownBackendError", 503),
+			want:    FailureClassTransient,
+			wantCap: false,
+		},
+		{
+			name:    "context deadline exceeded is transient",
+			err:     context.DeadlineExceeded,
+			want:    FailureClassTransient,
+			wantCap: false,
+		},
+		{
+			name:    "connection reset is transient",
+			err:     fmt.Errorf("read tcp: %w", syscall.ECONNRESET),
+			want:    FailureClassTransient,
+			wantCap: false,
+		},
+		{
+			name:    "Forbidden.RAM is terminal",
+			err:     sdkErr(ErrCodeForbiddenRAM, 403),
+			want:    FailureClassTerminal,
+			wantCap: false,
+		},
+		{
+			name:    "QuotaExceed.Instance is terminal",
+			err:     sdkErr(ErrCodeQuotaExceedInstance, 403),
+			want:    FailureClassTerminal,
+			wantCap: false,
+		},
+		{
+			name:    "SpotPriceLimitTooLow is terminal",
+			err:     sdkErr(ErrCodeSpotPriceLimitTooLow, 400),
+			want:    FailureClassTerminal,
+			wantCap: false,
+		},
+		{
+			name:    "InvalidParameter subcode is terminal",
+			err:     sdkErr("InvalidParameter.InstanceType", 400),
+			want:    FailureClassTerminal,
+			wantCap: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClassifyCreateError(tt.err)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantCap, got.IsCapacityFailure())
+			assert.Equal(t, tt.wantCap, IsInsufficientCapacityError(tt.err))
+		})
+	}
+}
 
 func TestIsInsufficientCapacityError(t *testing.T) {
 	tests := []struct {
@@ -32,9 +178,6 @@ func TestIsInsufficientCapacityError(t *testing.T) {
 		{"zone not on sale", fmt.Errorf("SDKError: %s", ErrCodeZoneNotOnSale), true},
 		{"vswitch ip not enough", fmt.Errorf("SDKError: %s", ErrCodeVSwitchIPNotEnough), true},
 		{
-			// Real message observed from RunInstances when an arm64 family is not
-			// sellable in a given zone; must be treated as retryable so the launch
-			// falls back to another zone's vSwitch.
 			name: "resource type not supported in zone",
 			err:  fmt.Errorf("user order resource type [EcsAmountChecker (instanceType: ecs.r8y.xlarge)] not exists in [cn-hangzhou-i]: %s", ErrCodeResourceTypeNotSupported),
 			want: true,

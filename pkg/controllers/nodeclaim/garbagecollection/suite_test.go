@@ -123,6 +123,7 @@ var _ = BeforeSuite(func() {
 		nil, // launchTemplateProvider
 		nil, // bootstrapProvider
 		nil,
+		nil,
 	)
 
 	watiDuration := time.Second * 10
@@ -169,6 +170,7 @@ var _ = Describe("GarbageCollectionController", func() {
 			vswitchProvider,
 			nil,
 			pricingProvider,
+			nil,
 			nil,
 			nil,
 			nil,
@@ -955,12 +957,20 @@ func (m *MockECSClient) DescribeCapacityReservations(ctx context.Context, id str
 	return args.Get(0).(*ecs.DescribeCapacityReservationsResponse), args.Error(1)
 }
 
-func (m *MockECSClient) DescribePrice(ctx context.Context, instanceType string) (*ecs.DescribePriceResponse, error) {
-	args := m.Called(ctx, instanceType)
+func (m *MockECSClient) DescribePrice(ctx context.Context, request *ecs.DescribePriceRequest) (*ecs.DescribePriceResponse, error) {
+	args := m.Called(ctx, request)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*ecs.DescribePriceResponse), args.Error(1)
+}
+
+func (m *MockECSClient) DescribeSpotPriceHistory(ctx context.Context, request *ecs.DescribeSpotPriceHistoryRequest) (*ecs.DescribeSpotPriceHistoryResponse, error) {
+	args := m.Called(ctx, request)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*ecs.DescribeSpotPriceHistoryResponse), args.Error(1)
 }
 
 func (m *MockECSClient) RunInstances(ctx context.Context, request *ecs.RunInstancesRequest) (*ecs.RunInstancesResponse, error) {
