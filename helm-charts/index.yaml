@@ -2,6 +2,27 @@ apiVersion: v1
 entries:
   karpenter:
   - apiVersion: v2
+    appVersion: 0.2.7
+    created: "2026-12-31T17:59:49.178118+08:00"
+    description: A Helm chart for Karpenter AlibabaCloud Provider
+    digest: 9addbd70c7d83b63a1f3cdf7dd5f2d49b48d32b5540887a9115c071060dd39dc
+    home: https://github.com/AliyunContainerService/karpenter-provider-alibabacloud
+    keywords:
+    - karpenter
+    - alibabacloud
+    - kubernetes
+    - autoscaling
+    maintainers:
+    - email: kubernetes@alibaba-inc.com
+      name: Alibaba Cloud Container Service Team
+    name: karpenter
+    sources:
+    - https://github.com/AliyunContainerService/karpenter-provider-alibabacloud
+    type: application
+    urls:
+    - https://github.com/AliyunContainerService/karpenter-provider-alibabacloud/releases/download/v0.2.7/karpenter-0.2.7.tgz
+    version: 0.2.7
+  - apiVersion: v2
     appVersion: 0.2.6
     created: "2026-12-28T14:38:46.610067+08:00"
     description: A Helm chart for Karpenter AlibabaCloud Provider
@@ -148,4 +169,4 @@ entries:
     urls:
     - https://github.com/AliyunContainerService/karpenter-provider-alibabacloud/releases/download/v0.2.3/helm-charts/karpenter-0.2.0.tgz
     version: 0.2.0
-generated: "2026-12-28T14:38:46.608393+08:00"
+generated: "2026-12-31T17:59:49.176825+08:00"
