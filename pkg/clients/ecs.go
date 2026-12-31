@@ -55,7 +55,8 @@ type ECSClient interface {
 	DescribeCapacityReservations(ctx context.Context, id string, tags map[string]string) (*ecs.DescribeCapacityReservationsResponse, error)
 
 	// Pricing operations
-	DescribePrice(ctx context.Context, instanceType string) (*ecs.DescribePriceResponse, error)
+	DescribePrice(ctx context.Context, request *ecs.DescribePriceRequest) (*ecs.DescribePriceResponse, error)
+	DescribeSpotPriceHistory(ctx context.Context, request *ecs.DescribeSpotPriceHistoryRequest) (*ecs.DescribeSpotPriceHistoryResponse, error)
 }
 
 // Image represents an ECS image
@@ -347,18 +348,23 @@ func (c *DefaultECSClient) DescribeCapacityReservations(ctx context.Context, id 
 }
 
 // DescribePrice implements ECSClient interface
-func (c *DefaultECSClient) DescribePrice(ctx context.Context, instanceType string) (*ecs.DescribePriceResponse, error) {
-
-	request := &ecs.DescribePriceRequest{
-		RegionId:     tea.String(c.region),
-		ResourceType: tea.String("instance"),
-		InstanceType: tea.String(instanceType),
+func (c *DefaultECSClient) DescribePrice(ctx context.Context, request *ecs.DescribePriceRequest) (*ecs.DescribePriceResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("describe price request is required")
 	}
-
-	response, err := c.client.DescribePrice(request)
-	if err != nil {
-		return nil, err
+	if request.RegionId == nil || *request.RegionId == "" {
+		request.RegionId = tea.String(c.region)
 	}
+	return c.client.DescribePrice(request)
+}
 
-	return response, nil
+// DescribeSpotPriceHistory implements ECSClient interface
+func (c *DefaultECSClient) DescribeSpotPriceHistory(ctx context.Context, request *ecs.DescribeSpotPriceHistoryRequest) (*ecs.DescribeSpotPriceHistoryResponse, error) {
+	if request == nil {
+		return nil, fmt.Errorf("describe spot price history request is required")
+	}
+	if request.RegionId == nil || *request.RegionId == "" {
+		request.RegionId = tea.String(c.region)
+	}
+	return c.client.DescribeSpotPriceHistory(request)
 }

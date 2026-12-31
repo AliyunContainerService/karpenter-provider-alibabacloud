@@ -91,7 +91,12 @@ func (m *MockECSClient) DescribeCapacityReservations(ctx context.Context, id str
 	panic("implement me")
 }
 
-func (m *MockECSClient) DescribePrice(ctx context.Context, instanceType string) (*ecs.DescribePriceResponse, error) {
+func (m *MockECSClient) DescribePrice(ctx context.Context, request *ecs.DescribePriceRequest) (*ecs.DescribePriceResponse, error) {
+	//TODO implement me
+	panic("implement me")
+}
+
+func (m *MockECSClient) DescribeSpotPriceHistory(ctx context.Context, request *ecs.DescribeSpotPriceHistoryRequest) (*ecs.DescribeSpotPriceHistoryResponse, error) {
 	//TODO implement me
 	panic("implement me")
 }
